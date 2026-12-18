@@ -226,6 +226,7 @@
 
     const LOCAL_RESPUESTAS_KEY = "global_life_respuestas_borrador";
     const LOCAL_BLOQUE_KEY = "global_life_bloque_actual";
+    const LOCAL_PREGUNTAS_CACHE_KEY = "global_life_preguntas_cache";
 
     let correoValido = false;
     let celularValido = false;
@@ -235,52 +236,759 @@
     let indexBloqueActual = 0; 
     let preguntasCargadasServidor = [];
     
-    // VARIABLES DE CONTROL
     let seccionASaltarID = null;
-    let bloqueoGuardado = true; // Candado para evitar que eventos automáticos borren el progreso al cargar la página
-    let padsFirma = []; // Referencias a los pads de firma para limpiar/restaurar
+    let bloqueoGuardado = true;
+    let padsFirma = [];
 
     document.addEventListener("DOMContentLoaded", function() {
         const container = document.getElementById("dynamicQuestionsContainer");
         const navButtons = document.getElementById("navigationButtons");
 
+        // 1. CARGA INSTANTÁNEA desde caché si existe
+        const cacheStr = localStorage.getItem(LOCAL_PREGUNTAS_CACHE_KEY);
+        if (cacheStr) {
+            try {
+                const preguntasCache = JSON.parse(cacheStr);
+                if (Array.isArray(preguntasCache) && preguntasCache.length > 0) {
+                    renderizarFormulario(preguntasCache, container, navButtons);
+                }
+            } catch (e) {
+                console.warn("Caché inválida, recargando...");
+            }
+        }
+
+        // 2. ACTUALIZACIÓN DESDE GOOGLE SHEETS
         fetch(`${WEB_APP_URL}?getQuestions=true`)
-            .then(response => response.json())
+            .then(response => {
+                if (!response.ok) throw new Error("Error HTTP: " + response.status);
+                return response.json();
+            })
             .then(data => {
-                container.innerHTML = ""; 
+                if (data.result === "success" && data.preguntas && data.preguntas.length > 0) {
+                    const nuevoJson = JSON.stringify(data.preguntas);
+                    const cambio = (nuevoJson !== cacheStr);
+                    localStorage.setItem(LOCAL_PREGUNTAS_CACHE_KEY, nuevoJson);
+
+                    if (!cacheStr || cambio) {
+                        renderizarFormulario(data.preguntas, container, navButtons);
+                    }
+                } else if (!cacheStr) {
+                    container.innerHTML = `<div style="color:#e74c3c; text-align:center; padding:10px;"><strong>Error:</strong> ${data.error || "No hay preguntas en la hoja."}</div>`;
+                }
+            })
+            .catch(error => {
+                console.error("Error cargando preguntas:", error);
+                if (!cacheStr) {
+                    container.innerHTML = `<div style="color:#e74c3c; text-align:center; padding:10px;"><strong>No se pudo conectar con Google Sheets.</strong><br><small>${error.message}</small></div>`;
+                }
+            });
+    });
+
+    function renderizarFormulario(preguntas, container, navButtons) {
+        container.innerHTML = "";
+        padsFirma = [];
+        tieneCelular = false;
+        preguntasCargadasServidor = preguntas;
+
+        const seccionesUnicas = [...new Set(preguntas
+            .filter(p => parseInt(p.seccion, 10) !== 0)
+            .map(p => parseInt(p.seccion, 10))
+        )].sort((a, b) => a - b);
+
+        listaBloquesId = [0, ...seccionesUnicas];
+
+        // Sección 0: Habeas Data
+        const bloqueHabeas = document.createElement("div");
+        bloqueHabeas.className = "form-block bloque-seccion-0 active";
+        bloqueHabeas.innerHTML = `
+            <div class="habeas-data-container">
+                <div class="habeas-data-title">HABEAS DATA</div>
+                <div class="habeas-data-subtitle">(Ley 1581 de 2012)</div>
+                <p>De conformidad con lo previsto en la "Ley Estatutaria 1581 de 2012", y sus "Decretos reglamentarios" 1377 de 2013 y 1074 de 2015 capitulo 25; autorizo de manera previa, informada ,consentida, voluntaria e inequívoca como Titular de datos a la IPS "GLOBAL LIFE AMBULANCIAS SAS" para que realice el respectivo tratamiento de mis datos personales, mis imágenes y/o videos, y en especial aquellos definidos como datos sensibles, para que sean incorporados en una base de datos, responsabilidad de "GLOBAL LIFE AMBULANCIAS SAS"; tratados con las siguientes finalidades; académicos, empresariales, investigativos, científicos, de proyección social, comerciales, culturales, recreativos, deportivos, de interés general nacional e internacional, y para las actividades que se enmarquen dentro del objeto social, académico e institucional.</p>
+                <p>De igual modo, declaro que no me encuentro obligado a autorizar el tratamiento de mis datos personales sensibles y que he sido informado que puedo ejercer los derechos de acceso, corrección, supresión, revocación o reclamo por infracción sobre mis datos, mediante escrito dirigido a "GLOBAL LIFE AMBULANCIAS SAS" en la dirección de correo electrónico notificacionesglobal@glambulancias.com, indicando en el "Asunto"; el derecho que deseo ejercer; o mediante correo ordinario remitido a la dirección, Cl 163 16 C 62 en la ciudad de Bogotá D.C. con base en la política de tratamiento de protección de datos, a la cual podré tener acceso en la página web http://www.glambulancias.com/</p>
+            </div>
+            <div class="form-group">
+                <label style="text-align: center; font-weight: bold; margin-bottom: 12px;">¿Autoriza el tratamiento de datos, según lo anteriormente mencionado?<span class="requerido">*</span></label>
+                <select id="autorizaHabeas" name="¿Autoriza el tratamiento de datos, según lo anteriormente mencionado?" required style="border: 2px solid #2263fc;">
+                    <option value="" disabled selected>Seleccione una opción</option>
+                    <option value="SI">SI</option>
+                    <option value="NO">NO</option>
+                </select>
+            </div>
+        `;
+        container.appendChild(bloqueHabeas);
+        bloqueHabeas.querySelector("#autorizaHabeas").addEventListener("change", manejarRespuestaHabeasData);
+
+        seccionesUnicas.forEach(secId => {
+            const bloqueDiv = document.createElement("div");
+            bloqueDiv.className = `form-block bloque-seccion-${secId}`;
+            container.appendChild(bloqueDiv);
+        });
+
+        preguntas.forEach(preg => {
+            const seccionId = parseInt(preg.seccion, 10);
+            if (seccionId === 0) return;
+
+            const targetBlock = container.querySelector(`.bloque-seccion-${seccionId}`);
+            if (!targetBlock) return;
+
+            const formGroup = document.createElement("div");
+            formGroup.className = "form-group";
+
+            const valorObligatorio = preg.obligatoria ? preg.obligatoria.toString().toLowerCase().trim() : "";
+            const esObligatoria = (valorObligatorio === "si" || valorObligatorio === "sí");
+
+            const label = document.createElement("label");
+            label.innerHTML = preg.texto + (esObligatoria ? '<span class="requerido">*</span>' : '');
+            formGroup.appendChild(label);
+
+            const nombrePregunta = preg.texto.toLowerCase().trim();
+            const tipoPreguntaStr = preg.tipo ? preg.tipo.toLowerCase().trim() : "";
+            let inputElement = null;
+
+            if (tipoPreguntaStr === "firma") {
+                const wrapper = document.createElement("div");
+                wrapper.className = "signature-wrapper";
+
+                const canvas = document.createElement("canvas");
+                canvas.className = "signature-pad";
+                canvas.width = 320;
+                canvas.height = 140;
+
+                inputElement = document.createElement("input");
+                inputElement.type = "hidden";
+                inputElement.name = preg.texto;
+                inputElement.className = "input-firma-hidden";
+                if (esObligatoria) inputElement.required = true;
+
+                const btnLimpiar = document.createElement("button");
+                btnLimpiar.type = "button";
+                btnLimpiar.className = "btn-clear-sig";
+                btnLimpiar.innerText = "Limpiar firma";
+
+                const errorSpan = document.createElement("span");
+                errorSpan.className = "error-texto";
+                errorSpan.innerText = "Por favor, realice su firma antes de continuar.";
+
+                wrapper.appendChild(canvas);
+                wrapper.appendChild(btnLimpiar);
+                formGroup.appendChild(wrapper);
+                formGroup.appendChild(inputElement);
+                formGroup.appendChild(errorSpan);
+
+                const padObj = inicializarPadFirma(canvas, inputElement, wrapper, btnLimpiar, errorSpan);
+                padsFirma.push(padObj);
+
+            } else if (nombrePregunta.includes("fecha") || tipoPreguntaStr === "fecha" || tipoPreguntaStr === "date") {
+                inputElement = document.createElement("input");
+                inputElement.type = "date";
+                inputElement.name = preg.texto;
+                if (esObligatoria) inputElement.required = true;
+
+            } else if (nombrePregunta.includes("correo") || nombrePregunta.includes("email")) {
+                inputElement = document.createElement("input");
+                inputElement.type = "email";
+                inputElement.name = preg.texto;
+                inputElement.id = "campoCorreo";
+                inputElement.placeholder = "ejemplo@correo.com";
+                if (esObligatoria) inputElement.required = true;
+                inputElement.autocomplete = "email";
+
+                const errorSpan = document.createElement("span");
+                errorSpan.className = "error-texto";
+                errorSpan.id = "errorCorreoTexto";
+                errorSpan.innerText = "Por favor, introduce un dominio válido";
+                formGroup.appendChild(inputElement);
+                formGroup.appendChild(errorSpan);
+
+                inputElement.addEventListener("input", convertirAMinusculas);
+                inputElement.addEventListener("input", validarCorreoEnTiempoReal);
+                inputElement.addEventListener("change", validarCorreoEnTiempoReal);
+
+            } else if (nombrePregunta.includes("celular") || nombrePregunta.includes("telefono") || nombrePregunta.includes("móvil")) {
+                tieneCelular = true;
+                inputElement = document.createElement("input");
+                inputElement.type = "tel";
+                inputElement.name = preg.texto;
+                inputElement.id = "campoCelular";
+                inputElement.placeholder = "3008123125";
+                inputElement.maxLength = 10;
+                if (esObligatoria) inputElement.required = true;
+
+                const errorSpan = document.createElement("span");
+                errorSpan.className = "error-texto";
+                errorSpan.id = "errorCelularTexto";
+                errorSpan.innerText = "Debe tener exactamente 10 dígitos (sin espacios)";
+                formGroup.appendChild(inputElement);
+                formGroup.appendChild(errorSpan);
+
+                inputElement.addEventListener("input", validarCelularSinEspacios);
+
+            } else if (tipoPreguntaStr === "numero") {
+                inputElement = document.createElement("input");
+                inputElement.type = "tel";
+                inputElement.name = preg.texto;
+                inputElement.placeholder = "Ingrese un número (máx. 10 dígitos)";
+                inputElement.maxLength = 10;
+                if (esObligatoria) inputElement.required = true;
+
+                formGroup.appendChild(inputElement);
+
+                inputElement.addEventListener("input", function(e) {
+                    const cursor = e.target.selectionStart;
+                    let nums = e.target.value.replace(/\D/g, "");
+                    if (nums.length > 10) nums = nums.slice(0, 10);
+                    e.target.value = nums;
+                    e.target.setSelectionRange(cursor, cursor);
+                    if (nums.trim() !== "") e.target.classList.remove("campo-invalido");
+                    guardarProgresoEnTiempoReal();
+                });
+
+            } else if (tipoPreguntaStr === "seleccion") {
+                inputElement = document.createElement("select");
+                inputElement.name = preg.texto;
+                if (esObligatoria) inputElement.required = true;
+
+                const optDefault = document.createElement("option");
+                optDefault.value = ""; optDefault.disabled = true; optDefault.selected = true; optDefault.innerText = "Seleccione una opción";
+                inputElement.appendChild(optDefault);
+
+                if (preg.opciones) {
+                    preg.opciones.forEach(opt => {
+                        const option = document.createElement("option");
+                        option.value = opt; option.innerText = opt;
+                        inputElement.appendChild(option);
+                    });
+                }
+
+            } else {
+                inputElement = document.createElement("input");
+                inputElement.type = "text";
+                inputElement.name = preg.texto;
+                inputElement.placeholder = "Escriba su Respuesta";
+                if (esObligatoria) inputElement.required = true;
+                inputElement.addEventListener("input", convertirAMayusculas);
+            }
+
+            if (tipoPreguntaStr !== "numero" && tipoPreguntaStr !== "firma") {
+                inputElement.addEventListener(inputElement.tagName === "SELECT" ? "change" : "input", function(e) {
+                    if (e.target.value.trim() !== "") e.target.classList.remove("campo-invalido");
+                    guardarProgresoEnTiempoReal();
+                });
+            }
+
+            if (nombrePregunta === "¿tiene hijos?" || nombrePregunta === "tiene hijos" || nombrePregunta === "tiene hijos?") {
+                inputElement.setAttribute("id", "preguntaTieneHijos");
+                const indexActual = listaBloquesId.indexOf(seccionId);
+                if (indexActual !== -1 && indexActual + 1 < listaBloquesId.length) {
+                    seccionASaltarID = listaBloquesId[indexActual + 1];
+                }
+                inputElement.addEventListener("change", () => actualizarVisualizacionBloques());
+            }
+
+            if (inputElement && inputElement.tagName === "INPUT" && tipoPreguntaStr !== "firma") {
+                inputElement.setAttribute("autocomplete", "off");
+                inputElement.value = "";
+            }
+
+            if (!formGroup.contains(inputElement)) {
+                formGroup.appendChild(inputElement);
+            }
+            targetBlock.appendChild(formGroup);
+        });
+
+        navButtons.style.display = "flex";
+
+        const borradorRespuestas = localStorage.getItem(LOCAL_RESPUESTAS_KEY);
+        const borradorIndex = localStorage.getItem(LOCAL_BLOQUE_KEY);
+
+        if (borradorRespuestas && borradorIndex) {
+            document.getElementById("formContent").style.display = "none";
+            document.getElementById("draftScreen").style.display = "block";
+        } else {
+            bloqueoGuardado = false;
+            actualizarVisualizacionBloques();
+        }
+    }
+
+    function inicializarPadFirma(canvas, hiddenInput, wrapper, btnLimpiar, errorSpan) {
+        const ctx = canvas.getContext("2d");
+        let dibujando = false;
+        let tieneTrazo = false;
+
+        function limpiarLienzo() {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.strokeStyle = "#111111";
+            ctx.lineWidth = 2;
+            ctx.lineCap = "round";
+            ctx.lineJoin = "round";
+            hiddenInput.value = "";
+            tieneTrazo = false;
+            wrapper.classList.remove("campo-invalido", "campo-valido");
+            if (errorSpan) errorSpan.style.display = "none";
+            guardarProgresoEnTiempoReal();
+        }
+
+        function restaurarDesdeBase64(dataUrl) {
+            if (!dataUrl || !dataUrl.startsWith("data:image")) return;
+            const img = new Image();
+            img.onload = function() {
+                ctx.fillStyle = "#ffffff";
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                tieneTrazo = true;
+                wrapper.classList.add("campo-valido");
+                wrapper.classList.remove("campo-invalido");
+            };
+            img.src = dataUrl;
+        }
+
+        limpiarLienzo();
+
+        function obtenerPosicion(e) {
+            const rect = canvas.getBoundingClientRect();
+            const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+            const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+            const scaleX = canvas.width / rect.width;
+            const scaleY = canvas.height / rect.height;
+            return {
+                x: (clientX - rect.left) * scaleX,
+                y: (clientY - rect.top) * scaleY
+            };
+        }
+
+        function iniciarTrazo(e) {
+            e.preventDefault();
+            dibujando = true;
+            const pos = obtenerPosicion(e);
+            ctx.beginPath();
+            ctx.moveTo(pos.x, pos.y);
+        }
+
+        function trazar(e) {
+            if (!dibujando) return;
+            e.preventDefault();
+            const pos = obtenerPosicion(e);
+            ctx.lineTo(pos.x, pos.y);
+            ctx.stroke();
+            tieneTrazo = true;
+        }
+
+        function finalizarTrazo() {
+            if (!dibujando) return;
+            dibujando = false;
+            if (tieneTrazo) {
+                hiddenInput.value = canvas.toDataURL("image/jpeg", 0.4);
+                wrapper.classList.remove("campo-invalido");
+                wrapper.classList.add("campo-valido");
+                if (errorSpan) errorSpan.style.display = "none";
+                guardarProgresoEnTiempoReal();
+            }
+        }
+
+        canvas.addEventListener("mousedown", iniciarTrazo);
+        canvas.addEventListener("mousemove", trazar);
+        window.addEventListener("mouseup", finalizarTrazo);
+
+        canvas.addEventListener("touchstart", iniciarTrazo, { passive: false });
+        canvas.addEventListener("touchmove", trazar, { passive: false });
+        window.addEventListener("touchend", finalizarTrazo);
+
+        btnLimpiar.addEventListener("click", limpiarLienzo);
+
+        return {
+            name: hiddenInput.name,
+            limpiar: limpiarLienzo,
+            restaurar: restaurarDesdeBase64
+        };
+    }
+
+    function manejarRespuestaHabeasData() {
+        const select = document.getElementById("autorizaHabeas");
+        const btnSiguiente = document.getElementById("btnSiguiente");
+        const msgDiv = document.getElementById('statusMensaje');
+
+        if (select.value === "SI") {
+            btnSiguiente.disabled = false;
+            msgDiv.style.display = "none";
+            guardarProgresoEnTiempoReal();
+        } else if (select.value === "NO") {
+            btnSiguiente.disabled = true;
+            bloquearFormularioPorHabeasData();
+        }
+    }
+
+    function bloquearFormularioPorHabeasData() {
+        localStorage.removeItem(LOCAL_RESPUESTAS_KEY);
+        localStorage.removeItem(LOCAL_BLOQUE_KEY);
+        document.getElementById("formContent").style.display = "none";
+        
+        const msgDiv = document.getElementById('statusMensaje');
+        msgDiv.innerHTML = `
+            <div style="font-size: 16px; margin-bottom: 20px; line-height: 1.5; color: #333333;">
+                <strong>Registro Cancelado</strong><br><br>
+                Usted ha seleccionado que <strong>NO autoriza</strong> el tratamiento de sus datos. Es un requisito legal obligatorio.<br>
+            </div>
+            <button class="btn-green" type="button" onclick="reiniciarFormulario()" style="margin-top: 10px; width: auto;">Iniciar de nuevo</button>
+        `;
+        msgDiv.className = "mensaje error";
+        msgDiv.style.display = "block";
+    }
+
+    function guardarProgresoEnTiempoReal() {
+        if (bloqueoGuardado) return;
+
+        actualizarEstadoBotonEnviar();
+        const formulario = document.getElementById("sheetForm");
+        const formData = new FormData(formulario);
+        const progreso = {};
+        for (const [key, value] of formData.entries()) progreso[key] = value;
+        
+        localStorage.setItem(LOCAL_RESPUESTAS_KEY, JSON.stringify(progreso));
+        localStorage.setItem(LOCAL_BLOQUE_KEY, indexBloqueActual.toString());
+    }
+
+    function recuperarBorrador() {
+        const borradorRespuestas = JSON.parse(localStorage.getItem(LOCAL_RESPUESTAS_KEY));
+        const borradorIndex = localStorage.getItem(LOCAL_BLOQUE_KEY);
+
+        if (borradorRespuestas) {
+            for (const campoNombre in borradorRespuestas) {
+                const elementos = document.getElementsByName(campoNombre);
+                elementos.forEach(elem => elem.value = borradorRespuestas[campoNombre]);
+            }
+
+            padsFirma.forEach(pad => {
+                if (borradorRespuestas[pad.name]) {
+                    pad.restaurar(borradorRespuestas[pad.name]);
+                }
+            });
+            
+            const inputCorreo = document.getElementById("campoCorreo");
+            if (inputCorreo) validarCorreoEnTiempoReal({ target: inputCorreo });
+            const inputCelular = document.getElementById("campoCelular");
+            if (inputCelular) validarCelularSinEspacios({ target: inputCelular });
+
+            const selectHabeas = document.getElementById("autorizaHabeas");
+            if (selectHabeas && selectHabeas.value === "SI") {
+                document.getElementById("btnSiguiente").disabled = false;
+            }
+
+            if (borradorIndex) {
+                indexBloqueActual = parseInt(borradorIndex, 10);
+                if (indexBloqueActual >= listaBloquesId.length) indexBloqueActual = 0;
+            }
+        }
+        document.getElementById("draftScreen").style.display = "none";
+        document.getElementById("formContent").style.display = "block";
+        bloqueoGuardado = false;
+        actualizarVisualizacionBloques();
+    }
+
+    function descartarBorrador() {
+        localStorage.removeItem(LOCAL_RESPUESTAS_KEY);
+        localStorage.removeItem(LOCAL_BLOQUE_KEY);
+        document.getElementById("sheetForm").reset();
+
+        document.querySelectorAll('#sheetForm input, #sheetForm select').forEach(c => { 
+            c.value = ""; 
+            c.className = ""; 
+        });
+        padsFirma.forEach(pad => pad.limpiar());
+        document.querySelectorAll('.error-texto').forEach(s => s.style.display = "none");
+        correoValido = false; 
+        celularValido = false;
+
+        indexBloqueActual = 0;
+        document.getElementById("draftScreen").style.display = "none";
+        document.getElementById("formContent").style.display = "block";
+        bloqueoGuardado = false;
+        actualizarVisualizacionBloques();
+    }
+
+    function cambiarBloque(direccion) {
+        if (direccion === 1 && !validarBloqueActual()) {
+            alert("Por favor, rellene todos los campos obligatorios marcados en rojo antes de continuar.");
+            return;
+        }
+
+        const idSeccionActual = listaBloquesId[indexBloqueActual];
+        const bloqueAnterior = document.querySelector(`.bloque-seccion-${idSeccionActual}`);
+        if (bloqueAnterior) bloqueAnterior.classList.remove("active");
+
+        let nuevoIndex = indexBloqueActual + direccion;
+
+        const selectTieneHijos = document.getElementById("preguntaTieneHijos");
+        const omitirHijos = selectTieneHijos && (selectTieneHijos.value.toUpperCase() === "NO" || selectTieneHijos.value.toUpperCase() === "N0");
+        
+        if (omitirHijos && listaBloquesId[nuevoIndex] === seccionASaltarID) {
+            nuevoIndex += direccion; 
+            const bloqueSaltado = document.querySelector(`.bloque-seccion-${seccionASaltarID}`);
+            if(bloqueSaltado){
+                const campos = bloqueSaltado.querySelectorAll("input, select");
+                campos.forEach(c => c.value = "");
+            }
+        }
+
+        indexBloqueActual = nuevoIndex;
+        localStorage.setItem(LOCAL_BLOQUE_KEY, indexBloqueActual.toString());
+        actualizarVisualizacionBloques();
+    }
+
+    function actualizarVisualizacionBloques() {
+        const idSeccionNueva = listaBloquesId[indexBloqueActual];
+        const bloqueNuevo = document.querySelector(`.bloque-seccion-${idSeccionNueva}`);
+        
+        document.querySelectorAll(".form-block").forEach(b => b.classList.remove("active"));
+        if (bloqueNuevo) bloqueNuevo.classList.add("active");
+
+        const btnAtras = document.getElementById("btnAtras");
+        const btnSiguiente = document.getElementById("btnSiguiente");
+        const btnEnviar = document.getElementById("btnEnviar");
+
+        btnAtras.style.display = (indexBloqueActual === 0) ? "none" : "block";
+
+        let haySiguiente = false;
+        let indexEval = indexBloqueActual + 1;
+        const selectTieneHijos = document.getElementById("preguntaTieneHijos");
+        const omitirHijos = selectTieneHijos && (selectTieneHijos.value.toUpperCase() === "NO" || selectTieneHijos.value.toUpperCase() === "N0");
+
+        if (omitirHijos && listaBloquesId[indexEval] === seccionASaltarID) {
+            indexEval++;
+        }
+        
+        if (indexEval < listaBloquesId.length) {
+            haySiguiente = true;
+        }
+
+        if (indexBloqueActual === 0) {
+            const selectHabeas = document.getElementById("autorizaHabeas");
+            btnSiguiente.style.display = "block";
+            btnEnviar.style.display = "none";
+            btnSiguiente.disabled = (selectHabeas.value !== "SI");
+        } else if (!haySiguiente) {
+            btnSiguiente.style.display = "none";
+            btnEnviar.style.display = "block";
+            actualizarEstadoBotonEnviar();
+        } else {
+            btnSiguiente.style.display = "block";
+            btnSiguiente.disabled = false;
+            btnEnviar.style.display = "none";
+        }
+    }
+
+    function validarBloqueActual() {
+        const idSeccionActual = listaBloquesId[indexBloqueActual];
+        const bloqueDom = document.querySelector(`.bloque-seccion-${idSeccionActual}`);
+        if (!bloqueDom) return true;
+
+        if (idSeccionActual === 0) {
+            const selectHabeas = document.getElementById("autorizaHabeas");
+            return (selectHabeas.value === "SI");
+        }
+
+        const campos = bloqueDom.querySelectorAll("input, select");
+        let bloqueValido = true;
+
+        campos.forEach(campo => {
+            const esRequerido = campo.hasAttribute("required");
+            const valor = campo.value ? campo.value.trim() : "";
+
+            if (campo.type === "hidden" && campo.classList.contains("input-firma-hidden")) {
+                const wrapper = campo.parentNode.querySelector(".signature-wrapper");
+                const errorSpan = campo.parentNode.querySelector(".error-texto");
+                if (esRequerido && valor === "") {
+                    bloqueValido = false;
+                    if (wrapper) wrapper.classList.add("campo-invalido");
+                    if (errorSpan) errorSpan.style.display = "block";
+                } else {
+                    if (wrapper) wrapper.classList.remove("campo-invalido");
+                    if (errorSpan) errorSpan.style.display = "none";
+                }
+                return;
+            }
+
+            if (esRequerido && valor === "") {
+                bloqueValido = false;
+                campo.classList.add("campo-invalido");
+            } else if (!esRequerido && valor === "") {
+                campo.classList.remove("campo-invalido");
+            } else {
+                campo.classList.remove("campo-invalido");
                 
-                if (data.result === "success") {
-                    if (data.preguntas && data.preguntas.length > 0) {
-                        preguntasCargadasServidor = data.preguntas;
-                        
-                        const seccionesUnicas = [...new Set(data.preguntas
-                            .filter(p => parseInt(p.seccion, 10) !== 0)
-                            .map(p => parseInt(p.seccion, 10))
-                        )].sort((a, b) => a - b);
-                        
-                        listaBloquesId = [0, ...seccionesUnicas];
+                if (campo.id === "campoCorreo") {
+                    const esValido = validarCorreoEnTiempoReal({ target: campo });
+                    if (!esValido) {
+                        bloqueValido = false;
+                        campo.classList.add("campo-invalido");
+                    }
+                }
+                if (campo.id === "campoCelular") {
+                    const esValido = validarCelularSinEspacios({ target: campo });
+                    if (!esValido) {
+                        bloqueValido = false;
+                        campo.classList.add("campo-invalido");
+                    }
+                }
+            }
+        });
 
-                        // Sección 0: Habeas Data
-                        const bloqueHabeas = document.createElement("div");
-                        bloqueHabeas.className = "form-block bloque-seccion-0 active";
-                        bloqueHabeas.innerHTML = `
-                            <div class="habeas-data-container">
-                                <div class="habeas-data-title">HABEAS DATA</div>
-                                <div class="habeas-data-subtitle">(Ley 1581 de 2012)</div>
-                                <p>De conformidad con lo previsto en la "Ley Estatutaria 1581 de 2012", y sus "Decretos reglamentarios" 1377 de 2013 y 1074 de 2015 capitulo 25; autorizo de manera previa, informada ,consentida, voluntaria e inequívoca como Titular de datos a la IPS "GLOBAL LIFE AMBULANCIAS SAS" para que realice el respectivo tratamiento de mis datos personales, mis imágenes y/o videos, y en especial aquellos definidos como datos sensibles, para que sean incorporados en una base de datos, responsabilidad de "GLOBAL LIFE AMBULANCIAS SAS"; tratados con las siguientes finalidades; académicos, empresariales, investigativos, científicos, de proyección social, comerciales, culturales, recreativos, deportivos, de interés general nacional e internacional, y para las actividades que se enmarquen dentro del objeto social, académico e institucional.</p>
-                                <p>De igual modo, declaro que no me encuentro obligado a autorizar el tratamiento de mis datos personales sensibles y que he sido informado que puedo ejercer los derechos de acceso, corrección, supresión, revocación o reclamo por infracción sobre mis datos, mediante escrito dirigido a "GLOBAL LIFE AMBULANCIAS SAS" en la dirección de correo electrónico notificacionesglobal@glambulancias.com, indicando en el "Asunto"; el derecho que deseo ejercer; o mediante correo ordinario remitido a la dirección, Cl 163 16 C 62 en la ciudad de Bogotá D.C. con base en la política de tratamiento de protección de datos, a la cual podré tener acceso en la página web http://www.glambulancias.com/</p>
-                            </div>
-                            <div class="form-group">
-                                <label style="text-align: center; font-weight: bold; margin-bottom: 12px;">¿Autoriza el tratamiento de datos, según lo anteriormente mencionado?<span class="requerido">*</span></label>
-                                <select id="autorizaHabeas" name="¿Autoriza el tratamiento de datos, según lo anteriormente mencionado?" required style="border: 2px solid #2263fc;">
-                                    <option value="" disabled selected>Seleccione una opción</option>
-                                    <option value="SI">SI</option>
-                                    <option value="NO">NO</option>
-                                </select>
-                            </div>
-                        `;
-                        container.appendChild(bloqueHabeas);
-                        bloqueHabeas.querySelector("#autorizaHabeas").addEventListener("change", manejarRespuestaHabeasData);
+        return bloqueValido;
+    }
 
-                        seccionesUnicas.forEach(secId => {
-                            const bloqueDiv = document.create
+    function convertirAMayusculas(e) {
+        const s = e.target.selectionStart, end = e.target.selectionEnd;
+        e.target.value = e.target.value.toUpperCase();
+        e.target.setSelectionRange(s, end);
+    }
+
+    function convertirAMinusculas(e) {
+        const s = e.target.selectionStart, end = e.target.selectionEnd;
+        e.target.value = e.target.value.toLowerCase();
+        e.target.setSelectionRange(s, end);
+    }
+
+    function actualizarEstadoBotonEnviar() {
+        const btn = document.getElementById("btnEnviar");
+        if (!btn) return;
+        btn.disabled = false; 
+        btn.innerText = "Enviar Registro";
+    }
+
+    function validarCorreoEnTiempoReal(e) {
+        const i = (e && e.target) ? e.target : document.getElementById("campoCorreo");
+        if (!i) return true;
+        
+        const eDiv = i.parentNode.querySelector(".error-texto") || document.getElementById("errorCorreoTexto");
+        const v = i.value.trim();
+        const esRequerido = i.hasAttribute("required");
+
+        if (v === "") { 
+            i.className = ""; 
+            if (eDiv) eDiv.style.display = "none"; 
+            correoValido = !esRequerido; 
+        } else if (emailRegex.test(v)) { 
+            i.className = "campo-valido"; 
+            if (eDiv) eDiv.style.display = "none"; 
+            correoValido = true; 
+        } else { 
+            i.className = "campo-invalido"; 
+            if (eDiv) eDiv.style.display = "block"; 
+            correoValido = false; 
+        }
+        return correoValido;
+    }
+
+    function validarCelularSinEspacios(e) {
+        const input = (e && e.target) ? e.target : document.getElementById("campoCelular");
+        if (!input) return true;
+        
+        const err = input.parentNode.querySelector(".error-texto") || document.getElementById("errorCelularTexto");
+        const s = input.selectionStart;
+        let nums = input.value.replace(/\D/g, ""); 
+        if (nums.length > 10) nums = nums.slice(0, 10);
+        input.value = nums; 
+        if (e && e.target) input.setSelectionRange(s, s);
+        
+        const esRequerido = input.hasAttribute("required");
+
+        if (nums.length === 0) { 
+            input.className = ""; 
+            if (err) err.style.display = "none"; 
+            celularValido = !esRequerido; 
+        } else if (nums.length === 10) { 
+            input.className = "campo-valido"; 
+            if (err) err.style.display = "none"; 
+            celularValido = true; 
+        } else { 
+            input.className = "campo-invalido"; 
+            if (err) err.style.display = "block"; 
+            celularValido = false; 
+        }
+        return celularValido;
+    }
+
+    function enviarFormulario() {
+        if (!validarBloqueActual()) {
+            alert("Por favor rellene los campos obligatorios marcados en rojo antes de enviar.");
+            return;
+        }
+
+        const btn = document.getElementById('btnEnviar');
+        const msgDiv = document.getElementById('statusMensaje');
+        
+        btn.disabled = true;
+        btn.innerText = "Enviando registro...";
+        msgDiv.style.display = "none";
+
+        const formElement = document.getElementById('sheetForm');
+        const formData = new FormData(formElement);
+        const datosParaEnviar = {};
+        
+        for (const [key, val] of formData.entries()) {
+            if (key.toLowerCase().trim() !== "marca temporal" && val.trim() !== "") {
+                datosParaEnviar[key] = val;
+            }
+        }
+
+        fetch(WEB_APP_URL, { 
+            method: 'POST', 
+            mode: 'cors',
+            headers: {
+                'Content-Type': 'text/plain;charset=utf-8' 
+            },
+            body: JSON.stringify(datosParaEnviar)
+        })
+        .then(response => response.json())
+        .then(data => {
+            if(data.result === 'success') {
+                localStorage.removeItem(LOCAL_RESPUESTAS_KEY);
+                localStorage.removeItem(LOCAL_BLOQUE_KEY);
+                document.getElementById('formContent').style.display = 'none';
+                document.getElementById('decisionScreen').style.display = 'block';
+            } else {
+                msgDiv.innerText = "Error al guardar: " + (data.error || "");
+                msgDiv.className = "mensaje error";
+                msgDiv.style.display = "block";
+                btn.disabled = false; btn.innerText = "Enviar Registro";
+            }
+        })
+        .catch(error => {
+            console.error(error);
+            msgDiv.innerText = "Error de conexión con el servidor.";
+            msgDiv.className = "mensaje error"; msgDiv.style.display = "block";
+            btn.disabled = false; btn.innerText = "Enviar Registro";
+        });
+    }
+
+    function reiniciarFormulario() {
+        localStorage.removeItem(LOCAL_RESPUESTAS_KEY);
+        localStorage.removeItem(LOCAL_BLOQUE_KEY);
+        document.getElementById('sheetForm').reset();
+        document.querySelectorAll('#sheetForm input, #sheetForm select').forEach(c => { c.value = ""; c.className = ""; });
+        padsFirma.forEach(pad => pad.limpiar());
+        document.querySelectorAll('.error-texto').forEach(s => s.style.display = "none");
+        correoValido = false; celularValido = false;
+        
+        const bAnt = document.querySelector(`.bloque-seccion-${listaBloquesId[indexBloqueActual]}`);
+        if (bAnt) bAnt.classList.remove("active");
+        
+        indexBloqueActual = 0;
+        actualizarVisualizacionBloques();
+        document.getElementById('decisionScreen').style.display = 'none';
+        document.getElementById('exitScreen').style.display = 'none';
+        document.getElementById('formContent').style.display = 'block';
+        bloqueoGuardado = false;
+    }
+
+    function salirDelFormulario() {
+        localStorage.removeItem(LOCAL_RESPUESTAS_KEY);
+        localStorage.removeItem(LOCAL_BLOQUE_KEY);
+        document.getElementById('decisionScreen').style.display = 'none';
+        document.getElementById('exitScreen').style.display = 'block';
+    }
+</script>
+
+</body>
+</html>
